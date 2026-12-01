@@ -154,8 +154,9 @@ def _store_operation(op_bank, name, node, dtype=None):
 def collect_layer_data(layer, x, attention_mask, position_ids, model, operation_dtype=None, last_k=1):
     """Run one decoder layer; retain only the CPU values needed for A curvature.
 
-    layer_input/V keep all key tokens. A keeps the last-k rows in its original dtype; Att_out
-    and o_proj keep those queries' feature vectors. Full attention and MLP
+    layer_input keeps all key tokens; V keeps only selected rows for head dimensions.
+    A keeps the last-k rows in its original dtype; Att_out and o_proj keep those
+    queries' feature vectors. Full attention and MLP
     computation still produce the hidden states required by the next layer.
     """
     if getattr(layer.self_attn, "sliding_window", None) is not None:
@@ -172,7 +173,7 @@ def collect_layer_data(layer, x, attention_mask, position_ids, model, operation_
     k = _reshape_for_heads(layer.self_attn.k_proj(x_norm), num_kv_heads, head_dim)
     v_linear = layer.self_attn.v_proj(x_norm)
     
-    _store_operation(operations, "v_proj", v_linear, operation_dtype)
+    _store_operation(operations, "v_proj", v_linear[:, -last_k:], operation_dtype)
     
     v = _reshape_for_heads(v_linear, num_kv_heads, head_dim)
     del v_linear, x_norm

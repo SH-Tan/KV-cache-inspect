@@ -66,7 +66,9 @@ class OnlineCurvature:
         self.projection = None
         operations = {
             "layer_input": hidden_states.detach().to(device="cpu", dtype=dtype),
-            "v_proj": values.detach().to(device="cpu", dtype=dtype).transpose(1, 2).reshape(batch, length, -1),
+            # V values only supply the head dimensions; copy selected rows only.
+            "v_proj": values[:, :, -last_k:].detach().to(device="cpu", dtype=dtype, copy=True)
+                .transpose(1, 2).reshape(batch, rows, -1),
             "A": attention.cpu(), "Att_out": attn_out, "o_proj": projected,
         }
         del logits, query, attention

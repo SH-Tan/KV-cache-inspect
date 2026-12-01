@@ -1,5 +1,77 @@
 # Per-prompt last-k-row A curvature
 
+## Prefill token feature inspection (no curvature)
+
+Use the separate launcher to compare **every token at every layer** through native
+model forward hooks, without changing the curvature calculation or compression:
+
+```bash
+# Same default datasets as run.sh; 50 prompts per dataset:
+bash graph_curvature/run_token_features.sh
+# Small subset of one dataset:
+TASK=longbench_lcc NUM_SAMPLES=2 bash graph_curvature/run_token_features.sh
+# A single chosen dataset prompt:
+TASK=longbench_lcc PROMPT_INDEX=10 NUM_SAMPLES=1 bash graph_curvature/run_token_features.sh
+# Or one literal/file prompt:
+PROMPT='The cat sat on the mat. The cat slept.' bash graph_curvature/run_token_features.sh
+PROMPT_FILE=/path/to/prompt.txt bash graph_curvature/run_token_features.sh
+```
+
+The default `TASKS` are `longbench_lcc,longbench_trec,longbench_qasper,longbench_multi_news`,
+matching `run.sh`, with `NUM_SAMPLES=50` per dataset in this inspection launcher.
+`TASKS`, `TASK`, `NUM_SAMPLES`, and `MAX_LENGTH` accept the same overrides.
+Prompts use the same `test_docs()` order and `doc_to_text()` rendering as curvature
+calculation. The model loads once per dataset; prompts stream one at a time, each
+through exactly **one native prefill forward pass**, with no decoding, generation,
+compression, or curvature calculation. Only the hidden-state vector entering each
+decoder layer is collected, **before that layer's input normalization**. Attention,
+V/O projections, and layer outputs are not collected.
+
+Outputs go to a new `logs/token_features/<timestamp>/` directory, with task
+subdirectories when multiple datasets are selected. Each
+`prompt_NNNNN/layer_NNN_input.txt` is a compact layer-level summary with no
+per-token entries. It reports the minimum, maximum, median, and mean across the
+tokens' feature means, feature medians, and L2 norms. It also describes the
+combined input magnitude (Frobenius norm) and the largest token's share of total
+squared magnitude. These aggregate numbers summarize the layer; individual
+feature vectors and token statistics are not saved as tables.
+
+Each TXT report has a matching `layer_NNN_input.png` in the same prompt folder,
+with three panels: **token index vs
+mean**, **token index vs median**, and **token index vs L2 norm**. These use
+separate linear y-axes and include every token in its original order, without
+smoothing or sampling. Figures use the same computed statistics as the TXT
+summary and require Matplotlib; no additional model forward pass
+is needed. Mean and median are signed; median averages the middle pair for even
+feature counts. Statistics reduce each token's feature coordinates independently.
+
+The TXT also gives minimum, maximum, and mean cosine similarity, Pearson
+correlation, and Euclidean distance across distinct token pairs, plus the number
+of defined pairs. Each unordered pair is counted once. Cosine
+compares direction, Pearson compares centered feature patterns, and Euclidean
+includes magnitude. Self-pairs are excluded. Zero-vector cosine and
+constant-vector Pearson are undefined and excluded, as are other nonfinite
+results. Magnitude concentration alone does not establish attention or causal
+importance. No per-token neighbors or pairwise score files are saved; `TOP_K`
+is no longer used.
+
+Each prompt's `prompt.txt` and `settings.json` preserve its original text, exact
+input token IDs, and dataset document index; run-level `settings.json` records
+shared settings and completed prompt count. Literal/file prompts have no automatic chat template. Prompts
+are complete unless `MAX_LENGTH` is explicitly set. Existing output directories
+and report/figure files are rejected to avoid overwrites or duplicate copies.
+Each prompt/layer saves exactly one TXT and one PNG, with the layer number in
+the filenames and no layer subfolders. There are no separate files
+per metric or raw activation dumps. `DEVICE=cpu` runs without a GPU; otherwise
+`GPU` selects the physical GPU. Only one decoder layer is placed on the GPU at a
+time, KV caching/logits/full attention outputs are disabled, and float32 CPU
+statistics are summarized immediately per layer. Exact pairwise comparisons take
+quadratic time in prompt length, but use row blocks (`BLOCK_SIZE=128`) instead of
+retaining full pairwise matrices. CPU feature storage scales with tokens ×
+feature width. `CPU_THREADS=32` controls CPU parallelism in the launcher.
+
+## Curvature calculation
+
 Compute one final curvature per head and key token along `layer_input -> v_proj -> Att_out -> o_proj`, using the last `min(k, prompt_length)` query rows. Every prompt and every key token keeps its own score. Saved per-head rankings sort **raw curvature descending**; compression instead keeps **more negative curvature**. Scores are never minimized across tokens or prompts.
 
 `run.sh` defaults to `LAST_K=1 QUERY_AGGREGATION=attention_mean`, using each head's original final A row unchanged and calculating and saving fresh scores (`RUN_CALCULATION=1 SAVE_CURVATURE=1 EVALUATE=0`). With one selected row, `attention_mean` passes it through without averaging across queries or heads. The Python CLI has the same row-selection defaults.
