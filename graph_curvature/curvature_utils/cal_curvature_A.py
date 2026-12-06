@@ -21,7 +21,7 @@ from .curv_tensor_utils import _get_matrix_torch, adaptive_chunksize
 
 # Fork workers inherit these read-only CPU arrays for one prompt.
 _WORKER_STATE = None
-CURVATURE_ALGORITHM_VERSION = 7
+CURVATURE_ALGORITHM_VERSION = 9
 
 
 def _transport_cost(mu, nu, cost):
@@ -81,6 +81,7 @@ def _compute_sequence(task):
         task = _sequence_task(task)
     seq_idx, mu, cost, prev_to_source, source_to_next = task
     scores = np.full(state.head_costs.shape[0], np.nan, dtype=curvature_np_dtype())
+    beta = float(state.beta[seq_idx])
     valid = np.flatnonzero(state.valid_heads[:, seq_idx])
     # With zero center mass, only the shared X-to-O block contributes to OT.
     reuse_transport = state.alpha == 0 and cost.shape[0] > 1 and cost.shape[1] > 1
@@ -95,7 +96,7 @@ def _compute_sequence(task):
         if transport is None or not reuse_transport:
             transport = _transport_cost(mu, state.nu, cost)
         if np.isfinite(transport):
-            scores[head] = (1.0 - transport / edge_cost) / (1.0 - state.alpha)
+            scores[head] = (1.0 - transport * beta / edge_cost) / (1.0 - state.alpha)
 
     count = len(valid)
     return seq_idx, scores, count, count * (cost.shape[0] - 1), count * len(state.next_active)
@@ -135,6 +136,7 @@ def _compute_a_curvature(
             head_costs=head_costs_np, valid_heads=valid_heads,
             repeat=num_heads // num_v_heads,
             nu=nu, next_active=next_active, alpha=alpha,
+            beta=operations['beta'],
             cpu_paths=prev_dist.device.type == 'cpu',
             path_inputs=(operations['layer_input'], prev_dist, next_dist, head_costs, head_dim),
         )
@@ -184,6 +186,8 @@ def compute_a_curvature(operations, layer_cache, alpha=0.0, device='cpu', worker
     Undefined curvatures are omitted; no finite contribution leaves NaN.
     curvature_both returns a dict of mean/min tensors from the same row solves.
     Rows are processed one at a time with O(heads * tokens) reduction storage.
+    Beta is shared across heads/rows from the full prompt's raw layer inputs.
+    Token 0 uses the same beta, OT calculation, and aggregation as other tokens.
     """
     if query_aggregation not in ('attention_mean', 'attention_max', 'curvature_mean', 'curvature_min',
                                  'curvature_both'):

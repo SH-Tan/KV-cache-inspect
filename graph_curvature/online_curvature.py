@@ -10,6 +10,7 @@ from graph_curvature.curvature_utils.cal_curvature_A import compute_a_curvature
 from graph_curvature.curvature_utils.curv_analysis_utils import _summarize_curvatures, save_a_curvature
 from graph_curvature.curvature_utils.curv_dtype_utils import curvature_torch_dtype
 from graph_curvature.model_utils import build_a_layer_cache
+from graph_curvature.token_feature_utils import token_feature_beta
 
 
 class OnlineCurvature:
@@ -18,6 +19,7 @@ class OnlineCurvature:
         self.output_dir = Path(output_dir)
         self.prompt_id = 0
         self.projection = None
+        self.beta = None
         if any(getattr(layer.self_attn, "sliding_window", None) is not None
                for layer in model.model.layers):
             raise NotImplementedError("Online curvature requires full attention, not sliding-window attention")
@@ -26,6 +28,15 @@ class OnlineCurvature:
     def capture(self, prompt_length):
         """Retain only the current layer's selected queries; ignore decoding."""
         last_k = self.settings.get("last_k", 1)
+        def record_layer_input(module, inputs, kwargs):
+            hidden = inputs[0] if inputs else kwargs["hidden_states"]
+            if hidden.shape[1] == prompt_length:
+                self.beta = token_feature_beta(
+                    hidden[0], use_beta=self.settings.get("use_beta", 1),
+                    normalization=self.settings.get("beta_normalization", "minmax"),
+                    temperature=self.settings.get("beta_temperature", 1.0),
+                )
+
         def record_projection(module, inputs, output):
             if inputs[0].shape[1] == prompt_length and self.projection is None:
                 dtype = curvature_torch_dtype()
@@ -34,14 +45,19 @@ class OnlineCurvature:
                     output[:, -last_k:].detach().to(device="cpu", dtype=dtype, copy=True),
                 )
 
+        layers = self.model.model.layers[self.settings.get("prune_layer_start", 0):
+                                         self.settings.get("prune_layer_end")]
         handles = [layer.self_attn.o_proj.register_forward_hook(record_projection)
-                   for layer in self.model.model.layers]
+                   for layer in layers]
+        handles.extend(layer.register_forward_pre_hook(record_layer_input, with_kwargs=True)
+                       for layer in layers)
         try:
             yield
         finally:
             for handle in handles:
                 handle.remove()
             self.projection = None
+            self.beta = None
 
     @torch.no_grad()
     def __call__(self, module, hidden_states, keys, values, attentions, kwargs):
@@ -65,12 +81,14 @@ class OnlineCurvature:
         attn_out, projected = self.projection
         self.projection = None
         operations = {
+            "beta": self.beta,
             "layer_input": hidden_states.detach().to(device="cpu", dtype=dtype),
             # V values only supply the head dimensions; copy selected rows only.
             "v_proj": values[:, :, -last_k:].detach().to(device="cpu", dtype=dtype, copy=True)
                 .transpose(1, 2).reshape(batch, rows, -1),
             "A": attention.cpu(), "Att_out": attn_out, "o_proj": projected,
         }
+        self.beta = None
         del logits, query, attention
         layer_cache = build_a_layer_cache(self.model, module.layer_idx, self.settings["compute_device"])
         curvature, metrics = compute_a_curvature(

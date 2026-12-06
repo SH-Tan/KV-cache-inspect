@@ -21,7 +21,7 @@ def finite_cost_statistics(values, chunk_size=65536):
 
 
 def _summarize_curvatures(curvature):
-    """Summarize one prompt's attention-entry curvatures, excluding undefined scores."""
+    """Summarize measured curvatures including token 0, excluding undefined scores."""
     values = curvature.detach().cpu().numpy() if torch.is_tensor(curvature) else np.asarray(curvature)
     finite = values[np.isfinite(values)]
     return {
@@ -35,7 +35,23 @@ def _summarize_curvatures(curvature):
     }
 
 
+def _summarize_beta(beta):
+    """Summarize actual curvature multipliers, including token 0."""
+    values = beta
+    return {
+        'sum': values.sum(dtype=torch.float64).item(), 'count': values.numel(),
+        'min': values.min().item() if values.numel() else float('nan'),
+        'max': values.max().item() if values.numel() else float('nan'),
+    }
+
+
 def _write_metrics(stream, metrics, curvature_summary):
+    beta = metrics['beta']
+    mean = beta['sum'] / beta['count'] if beta['count'] else float('nan')
+    stream.write(f'beta_mean: {mean:.8g}\n')
+    for name in ('min', 'max'):
+        value = beta[name] if beta['count'] else float('nan')
+        stream.write(f'beta_{name}: {value:.8g}\n')
     for part in ('prev', 'cur', 'next'):
         stats = metrics['costs'][part]
         mean = stats['sum'] / stats['count'] if stats['count'] else float('nan')
@@ -81,6 +97,7 @@ def write_curvature_summary(log_path, prompt_tokens, prompt_records, prompt_ids=
     log_path = Path(log_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     overall = {
+        'beta': {'sum': 0.0, 'count': 0, 'min': float('inf'), 'max': -float('inf')},
         'costs': {part: {'sum': 0.0, 'count': 0} for part in ('prev', 'cur', 'next')},
         'edge_evaluations': 0, 'in_neighbor_sum': 0, 'out_neighbor_sum': 0,
     }
@@ -88,11 +105,18 @@ def write_curvature_summary(log_path, prompt_tokens, prompt_records, prompt_ids=
         stream.write(f'prompt_count: {len(prompt_tokens)}\n')
         stream.write(f'total_token_length: {sum(prompt_tokens)}\n')
         stream.write(f'prompt_token_lengths: {prompt_tokens}\n')
+        stream.write('beta_statistics: include token 0\n')
         if prompt_ids is None:
             prompt_ids = range(len(prompt_tokens))
         for sample_idx, tokens, record in zip(prompt_ids, prompt_tokens, prompt_records):
             stream.write(f'\nprompt {sample_idx}:\ntoken_length: {tokens}\n')
             _write_metrics(stream, record, record['curvature'])
+            beta = record['beta']
+            for key in ('sum', 'count'):
+                overall['beta'][key] += beta[key]
+            if beta['count']:
+                overall['beta']['min'] = min(overall['beta']['min'], beta['min'])
+                overall['beta']['max'] = max(overall['beta']['max'], beta['max'])
             for part in ('prev', 'cur', 'next'):
                 for key in ('sum', 'count'):
                     overall['costs'][part][key] += record['costs'][part][key]

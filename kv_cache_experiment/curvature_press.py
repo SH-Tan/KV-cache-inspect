@@ -15,6 +15,19 @@ from transformers.models.llama.modeling_llama import repeat_kv
 
 
 CURVATURE_SCORE_METHODS = ("SnapKVPress", "PyramidKVPress", "ExpectedAttentionPress")
+DIRECT_CURVATURE_METHODS = ("curvature_min", "curvature_second_min", "curvature_mean")
+
+
+def pruning_layer_range(press, layer_count):
+    return range(press.prune_layer_start,
+                 layer_count if press.prune_layer_end is None else press.prune_layer_end)
+
+
+def layer_range_forward_hook(press, hook, module, inputs, kwargs, output):
+    """Leave caches outside the selected layer interval untouched."""
+    if module.layer_idx in pruning_layer_range(press, module.config.num_hidden_layers):
+        return hook(module, inputs, kwargs, output)
+    return output
 
 
 def model_window_attention(module, hidden_states, keys, window_size, position_embeddings):
@@ -44,6 +57,8 @@ class SavedCurvaturePress(ScorerPress):
     reduction: str = "min"
     prompt_id: int = 0
     curvature_provider: object = None
+    prune_layer_start: int = 0
+    prune_layer_end: int | None = None
 
     def load_curvature(self, layer_idx, length):
         path = Path(self.curvature_dir) / f"layer_{layer_idx:03d}" / f"prompt_{self.prompt_id:05d}.pt"
@@ -62,17 +77,21 @@ class SavedCurvaturePress(ScorerPress):
 
     def reduce_curvature(self, curvature):
         finite = torch.isfinite(curvature)
+        finite[:, 0] = False  # Token 0 has a protection sentinel, not a measured score.
         if self.reduction == "min":
             reduced = curvature.masked_fill(~finite, torch.inf).amin(dim=0)
         elif self.reduction == "second_min":
-            reduced = curvature.masked_fill(~finite, torch.inf).kthvalue(2, dim=0).values
+            reduced = (curvature.masked_fill(~finite, torch.inf).kthvalue(2, dim=0).values
+                       if curvature.shape[0] >= 2 else torch.full_like(curvature[0], torch.inf))
         elif self.reduction == "mean":
             reduced = curvature.masked_fill(~finite, 0).sum(dim=0, dtype=torch.float64) / finite.sum(dim=0)
         else:
             raise ValueError(f"Unknown curvature reduction: {self.reduction}")
         # Remove highest raw curvature first by retaining the lowest curvature.
         # kvpress keeps the highest importance scores; undefined tokens are last.
-        return (-reduced).masked_fill(~torch.isfinite(reduced), -torch.inf)
+        importance = (-reduced).masked_fill(~torch.isfinite(reduced), -torch.inf)
+        importance[0] = torch.inf
+        return importance
 
 
 def global_curvature_indices(scores, ratio):
@@ -87,22 +106,24 @@ def global_curvature_indices(scores, ratio):
 
 @dataclass
 class GlobalCurvaturePress(SavedCurvaturePress):
-    """Share one curvature budget across all layers, allowing empty layer caches."""
+    """Share one curvature budget across the selected pruning layers."""
 
     def post_init_from_model(self, model):
         self._scores, self._indices = [], None
         if any(getattr(layer.self_attn, "sliding_window", None) is not None
-               or getattr(layer.self_attn, "is_sliding", False) for layer in model.model.layers):
+               or getattr(layer.self_attn, "is_sliding", False)
+               for layer in model.model.layers[self.prune_layer_start:self.prune_layer_end]):
             raise NotImplementedError("Full-model curvature ranking requires full attention")
 
     def compress(self, module, hidden_states, keys, values, attentions, kwargs):
         if self.compression_ratio == 0:
             return keys, values
-        layers, length = module.config.num_hidden_layers, keys.shape[2]
+        selected_layers = pruning_layer_range(self, module.config.num_hidden_layers)
+        length = keys.shape[2]
         if self.curvature_provider is None:
             if self._indices is None:
                 # Map/reduce one file at a time; retain only one CPU score per token/layer.
-                scores = [self.reduce_curvature(self.load_curvature(index, length)) for index in range(layers)]
+                scores = [self.reduce_curvature(self.load_curvature(index, length)) for index in selected_layers]
                 self._indices = global_curvature_indices(scores, self.compression_ratio)
         else:
             cache = kwargs["past_key_values"]
@@ -110,17 +131,18 @@ class GlobalCurvaturePress(SavedCurvaturePress):
                 raise NotImplementedError("Online full-model curvature ranking requires an unquantized cache")
             curvature = self.curvature_provider(module, hidden_states, keys, values, attentions, kwargs)
             self._scores.append(self.reduce_curvature(curvature).cpu())
-            if module.layer_idx != layers - 1:
+            if module.layer_idx != selected_layers.stop - 1:
                 return keys, values
             # All scores are now available. Earlier caches are referenced in place, never copied.
             self._indices = global_curvature_indices(self._scores, self.compression_ratio)
             self._scores.clear()
-            for index, layer in enumerate(cache.layers[:-1]):
-                indices = self._indices[index].to(layer.keys.device)
+            for index in selected_layers[:-1]:
+                layer = cache.layers[index]
+                indices = self._indices[index - selected_layers.start].to(layer.keys.device)
                 layer.keys = layer.keys.index_select(2, indices)
                 layer.values = layer.values.index_select(2, indices)
-        indices = self._indices[module.layer_idx].to(keys.device)
-        if module.layer_idx == layers - 1:
+        indices = self._indices[module.layer_idx - selected_layers.start].to(keys.device)
+        if module.layer_idx == selected_layers.stop - 1:
             self._indices = None
         return keys.index_select(2, indices), values.index_select(2, indices)
 
@@ -139,15 +161,20 @@ def curvature_method_score(press, scorer, module, hidden_states, keys, values, a
         pooled = F.avg_pool1d(scores.masked_fill(~finite, 0), **pooling)
         counts = F.avg_pool1d(finite.to(scores.dtype), **pooling)
         scores = (pooled / counts.clamp_min(torch.finfo(scores.dtype).tiny)).masked_fill(~finite, -torch.inf)
-        return F.pad(scores, (0, press.window_size), value=torch.inf)
+        scores = F.pad(scores, (0, press.window_size), value=torch.finfo(scores.dtype).max)
+        scores[..., 0] = torch.inf
+        return scores
     # ExpectedAttention's predicted attention is replaced by curvature importance.
     # Softmax supplies nonnegative weights before its optional value-norm scaling.
     assert keys.shape[2] > press.n_sink, "Prompt must exceed the sink-token count"
-    scores = scores[..., press.n_sink:].softmax(dim=-1)
+    n_sink = max(1, press.n_sink)
+    scores = scores[..., n_sink:].softmax(dim=-1)
     scores = scores.masked_fill(~torch.isfinite(scores), 0)
     if press.use_vnorm:
-        scores = (scores + press.epsilon) * values[..., press.n_sink:, :].norm(dim=-1)
-    return F.pad(scores, (press.n_sink, 0), value=torch.inf)
+        scores = (scores + press.epsilon) * values[..., n_sink:, :].norm(dim=-1)
+    scores = F.pad(scores, (n_sink, 0), value=torch.finfo(scores.dtype).max)
+    scores[..., 0] = torch.inf
+    return scores
 
 
 @dataclass
@@ -155,13 +182,16 @@ class BudgetMatchedPyramidKVPress(PyramidKVPress):
     """Keep PyramidKV's layer allocation, correcting rounding to an exact total."""
 
     compute_window_attention = staticmethod(model_window_attention)
+    prune_layer_start: int = 0
+    prune_layer_end: int | None = None
 
     def get_layer_budget(self, module, q_len):
         if getattr(self, "_budget_length", None) != q_len:
-            layers = module.config.num_hidden_layers
+            layers = len(pruning_layer_range(self, module.config.num_hidden_layers))
+            config = SimpleNamespace(num_hidden_layers=layers)
             budgets = [
                 super(BudgetMatchedPyramidKVPress, self).get_layer_budget(
-                    SimpleNamespace(config=module.config, layer_idx=index), q_len,
+                    SimpleNamespace(config=config, layer_idx=index), q_len,
                 )
                 for index in range(layers)
             ]
@@ -177,32 +207,37 @@ class BudgetMatchedPyramidKVPress(PyramidKVPress):
                         if not remaining:
                             break
             self._budget_length, self._budgets = q_len, budgets
-        return self._budgets[module.layer_idx]
+        return self._budgets[module.layer_idx - self.prune_layer_start]
 
 
 def make_press(method, ratio, curvature_dir=".", *, score_source="native", curvature_reduction="mean",
-               curvature_provider=None, curvature_ranking="layer", **kwargs):
+               curvature_provider=None, curvature_ranking="layer",
+               prune_layer_start=0, prune_layer_end=None, **kwargs):
     """Create the same prefill-only methods in both comparison entry points."""
-    if method in ("curvature_min", "curvature_second_min", "curvature_mean"):
+    if method in DIRECT_CURVATURE_METHODS:
         if curvature_ranking not in ("layer", "model"):
             raise ValueError(f"Unknown curvature ranking: {curvature_ranking}")
         cls = GlobalCurvaturePress if curvature_ranking == "model" else SavedCurvaturePress
-        return cls(compression_ratio=ratio, curvature_dir=Path(curvature_dir),
-                   reduction=method.removeprefix("curvature_"),
-                   curvature_provider=curvature_provider, **kwargs)
-    if method == "PyramidKVPress":
-        cls = BudgetMatchedPyramidKVPress
-    elif method == "SnapKVPress":
-        cls = ModelScaledSnapKVPress
+        press = cls(compression_ratio=ratio, curvature_dir=Path(curvature_dir),
+                    reduction=method.removeprefix("curvature_"),
+                    curvature_provider=curvature_provider, **kwargs)
     else:
-        cls = getattr(kvpress, method)
-    if cls.forward_hook is not kvpress.BasePress.forward_hook:
-        raise ValueError(f"{method} does not use prefill-only compression")
-    press = cls(compression_ratio=ratio, **kwargs)
+        if method == "PyramidKVPress":
+            cls = BudgetMatchedPyramidKVPress
+        elif method == "SnapKVPress":
+            cls = ModelScaledSnapKVPress
+        else:
+            cls = getattr(kvpress, method)
+        if cls.forward_hook is not kvpress.BasePress.forward_hook:
+            raise ValueError(f"{method} does not use prefill-only compression")
+        press = cls(compression_ratio=ratio, **kwargs)
     if score_source == "curvature" and method in CURVATURE_SCORE_METHODS:
         press.curvature_scorer = SavedCurvaturePress(
             curvature_dir=Path(curvature_dir), reduction=curvature_reduction,
             curvature_provider=curvature_provider,
         )
         press.score = partial(curvature_method_score, press, press.curvature_scorer)
+    press.prune_layer_start, press.prune_layer_end = prune_layer_start, prune_layer_end
+    if prune_layer_start != 0 or prune_layer_end is not None:
+        press.forward_hook = partial(layer_range_forward_hook, press, press.forward_hook)
     return press

@@ -11,9 +11,9 @@ CACHE_DIR="${CACHE_DIR:-$REPO_DIR/llm_weights}"
 GPU="${GPU:-0}"
 DEVICE="${DEVICE:-cuda:0}"  # CUDA_VISIBLE_DEVICES maps the selected GPU to local cuda:0.
 DTYPE="${DTYPE:-auto}"
-# Match the datasets in run.sh; inspect 50 prompts per dataset by default.
+# Inspect 5 prompts per dataset by default.
 TASKS="${TASKS:-${TASK:-longbench_lcc,longbench_trec,longbench_qasper,longbench_multi_news}}"
-NUM_SAMPLES="${NUM_SAMPLES:-10}"
+NUM_SAMPLES="${NUM_SAMPLES:-5}"
 PROMPT_INDEX="${PROMPT_INDEX:-0}"
 MAX_LENGTH="${MAX_LENGTH:-}"
 BLOCK_SIZE="${BLOCK_SIZE:-128}"

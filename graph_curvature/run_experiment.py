@@ -18,7 +18,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, set_se
 
 from graph_curvature.curvature_utils.cal_curvature_A import CURVATURE_ALGORITHM_VERSION, compute_a_curvature
 from graph_curvature.curvature_utils.curv_analysis_utils import (
-    _summarize_curvatures, save_a_curvature, write_curvature_summary,
+    _summarize_beta, _summarize_curvatures, save_a_curvature, write_curvature_summary,
 )
 from graph_curvature.curvature_utils.curv_distribution_utils import _NEIGHBOR_KEEP_QUANTILE
 from graph_curvature.curvature_utils.curv_dtype_utils import (
@@ -26,6 +26,7 @@ from graph_curvature.curvature_utils.curv_dtype_utils import (
 )
 from graph_curvature.curvature_utils.layerwrapper_curv import collect_layer_data
 from graph_curvature.model_utils import capture_layer_inputs, build_a_layer_cache
+from graph_curvature.token_feature_utils import BETA_BASE, saved_beta_settings
 from kv_cache_experiment.comparison_utils import DEFAULT_METHODS, DEFAULT_RATIOS, configure_determinism
 from src.utils.cuda_memory_utils import release_cuda_memory
 
@@ -52,6 +53,11 @@ def parse_args():
     parser.add_argument("--layer-start", type=int, default=0)
     parser.add_argument("--layer-end", type=int, help="Exclusive layer index; defaults to all layers")
     parser.add_argument("--alpha", type=float, default=0.0)
+    parser.add_argument("--use-beta", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--beta-normalization", choices=("none", "minmax", "softmax", "exp"), default="minmax",
+                        help="Optional normalization after L2/sum(L2), across all tokens including token 0")
+    parser.add_argument("--beta-temperature", type=float, default=1.0,
+                        help="Positive softmax temperature: softmax(beta / temperature)")
     parser.add_argument("--last-k", type=int, default=1,
                         help="Use the last min(k, prompt length) attention query rows")
     parser.add_argument("--query-aggregation", default="attention_mean",
@@ -72,6 +78,8 @@ def parse_args():
     parser.add_argument("--curvature-ranking", choices=("layer", "model"), default="layer",
                         help="Rank direct curvature methods within each layer or across all layers")
     parser.add_argument("--evaluation-output-dir")
+    parser.add_argument("--prune-layer-start", type=int, default=0)
+    parser.add_argument("--prune-layer-end", type=int, help="Exclusive pruning layer index; defaults to all layers")
 
     args = parser.parse_args()
 
@@ -81,6 +89,8 @@ def parse_args():
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if not 0 <= args.alpha < 1:
         parser.error("--alpha must be in [0, 1)")
+    if not 0 < args.beta_temperature < float("inf"):
+        parser.error("--beta-temperature must be positive and finite")
     if args.max_length is not None and args.max_length < 1:
         parser.error("--max-length must be positive")
     if args.evaluate and not args.online_compression and not args.save_curvature:
@@ -137,6 +147,8 @@ def calculate_layer_curvature(model, layer_id, inputs, args):
             layer, hidden.to(args.device), None, positions, model,
             operation_dtype=curvature_torch_dtype(),
             last_k=args.last_k,
+            use_beta=args.use_beta and calculate, beta_normalization=args.beta_normalization,
+            beta_temperature=args.beta_temperature,
         )
         inputs[sample_idx] = hidden_out.cpu()
         del hidden_out
@@ -144,6 +156,7 @@ def calculate_layer_curvature(model, layer_id, inputs, args):
             del operations
             continue
 
+        beta_stats = _summarize_beta(operations['beta'])
         missing = {}
         for mode, output in outputs.items():
             path = output / f"layer_{layer_id:03d}" / f"prompt_{sample_idx:05d}.pt"
@@ -151,7 +164,11 @@ def calculate_layer_curvature(model, layer_id, inputs, args):
                 saved = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
                 if saved['token_count'] != hidden.shape[1]:
                     raise ValueError(f"Saved curvature prompt length changed: {path}")
-                prompt_records[mode].append(saved["metrics"])
+                record = saved["metrics"] | {
+                    "beta": beta_stats,
+                    "curvature": _summarize_curvatures(saved["curvature_scores"]["A"]),
+                }
+                prompt_records[mode].append(record)
                 print(f"Reusing {path}", flush=True)
                 del saved
             else:
@@ -169,7 +186,8 @@ def calculate_layer_curvature(model, layer_id, inputs, args):
         )
         curvatures = curvature if len(missing) == 2 else {next(iter(missing)): curvature}
         for mode, scores in curvatures.items():
-            record = metrics | {'query_aggregation': mode, 'curvature': _summarize_curvatures(scores)}
+            record = metrics | {'query_aggregation': mode, 'beta': beta_stats,
+                                'curvature': _summarize_curvatures(scores)}
             prompt_records[mode].append(record)
             if args.save_curvature:
                 save_a_curvature(missing[mode], layer_id, sample_idx, operations, scores, record)
@@ -218,13 +236,16 @@ def calculate_or_reuse(args):
         directory.mkdir(parents=True, exist_ok=True)
         settings_path = directory / "settings.json"
         settings = vars(args) | {"neighbor_keep_quantile": _NEIGHBOR_KEEP_QUANTILE,
+                                 "beta_base": BETA_BASE,
                                  "curvature_algorithm_version": CURVATURE_ALGORITHM_VERSION,
                                  "query_aggregation": mode, "output_dir": str(directory)}
         if settings_path.exists():
             previous = json.loads(settings_path.read_text())
+            previous.update(saved_beta_settings(previous))
             for key in ("model_path", "tokenizer_path", "task", "num_samples", "max_length", "dtype",
                         "curvature_dtype", "alpha", "seed", "layer_start", "layer_end", "neighbor_keep_quantile",
-                        "curvature_algorithm_version", "last_k", "query_aggregation"):
+                        "curvature_algorithm_version", "last_k", "query_aggregation", "use_beta", "beta_normalization",
+                        "beta_base", "beta_temperature"):
                 if previous.get(key) != settings[key]:
                     raise ValueError(f"Cannot reuse curvature with changed {key}: {previous.get(key)} -> {settings[key]}. "
                                      "Use a new output directory, or evaluate the existing scores with "
@@ -250,6 +271,7 @@ def calculate_or_reuse(args):
     del prompts, tokenizer
 
     settings = vars(args) | {
+        "beta_base": BETA_BASE,
         "prompt_count": len(inputs),
         "resolved_model_dtype": str(model.dtype),
         "prompt_tokens": [hidden.shape[1] for hidden in inputs],
@@ -280,7 +302,8 @@ def main():
                      device=args.device, max_new_tokens=args.max_new_tokens,
                      output_dir=args.evaluation_output_dir, online_settings=vars(args),
                      score_source=args.score_source, curvature_reduction=args.curvature_reduction,
-                     curvature_ranking=args.curvature_ranking)
+                     curvature_ranking=args.curvature_ranking,
+                     prune_layer_start=args.prune_layer_start, prune_layer_end=args.prune_layer_end)
         return
     calculate_or_reuse(args)
     if args.evaluate:
@@ -293,7 +316,8 @@ def main():
             evaluate_run(output, methods=args.presses, compression_ratios=args.compression_ratios,
                          device=args.device, max_new_tokens=args.max_new_tokens,
                          output_dir=evaluation, score_source=args.score_source,
-                         curvature_reduction=args.curvature_reduction, curvature_ranking=args.curvature_ranking)
+                         curvature_reduction=args.curvature_reduction, curvature_ranking=args.curvature_ranking,
+                         prune_layer_start=args.prune_layer_start, prune_layer_end=args.prune_layer_end)
 
 
 if __name__ == "__main__":

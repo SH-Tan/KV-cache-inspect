@@ -1,12 +1,43 @@
 # Per-prompt last-k-row A curvature
 
+## Beta statistics only (no curvature)
+
+```bash
+bash graph_curvature/run_beta_statistics.sh
+TASK=longbench_lcc NUM_SAMPLES=2 bash graph_curvature/run_beta_statistics.sh
+PROMPT='The cat sat on the mat.' bash graph_curvature/run_beta_statistics.sh
+# Compare beta settings (each invocation creates a separate timestamped run):
+USE_BETA=0 bash graph_curvature/run_beta_statistics.sh
+USE_BETA=1 BETA_NORMALIZATION=none bash graph_curvature/run_beta_statistics.sh
+USE_BETA=1 BETA_NORMALIZATION=minmax bash graph_curvature/run_beta_statistics.sh
+USE_BETA=1 BETA_NORMALIZATION=softmax bash graph_curvature/run_beta_statistics.sh
+BETA_NORMALIZATION=softmax BETA_TEMPERATURE=0.1 bash graph_curvature/run_beta_statistics.sh
+USE_BETA=1 BETA_NORMALIZATION=exp bash graph_curvature/run_beta_statistics.sh
+```
+
+This standalone launcher has its own model/device/dataset and beta controls;
+it does not call `run_token_features.sh`. It directly runs the shared Python
+native-prefill collector in beta-only mode, with 5 prompts per dataset by default.
+It writes only beta
+reports to `logs/beta_statistics/<timestamp>/`: each prompt/layer gets one
+`layer_NNN_input.txt` with beta **mean, min, max**, and one matching PNG showing
+**token index vs beta value**. Token 0 is included in the calculation, statistics,
+and curve. It reuses the
+algorithm's `token_feature_beta` calculation on raw decoder inputs, in float32
+blocks, retaining only one CPU scalar per token. With min-max normalization,
+equal norms use beta 1.
+No curvature, transport, token-pair comparisons, or compression runs. The normal
+token-feature launcher and curvature algorithm keep their existing behavior.
+`USE_BETA` and `BETA_NORMALIZATION` select the same beta behavior as `run.sh` below;
+the text report records both, and the plot scales to the actual beta values.
+
 ## Prefill token feature inspection (no curvature)
 
 Use the separate launcher to compare **every token at every layer** through native
 model forward hooks, without changing the curvature calculation or compression:
 
 ```bash
-# Same default datasets as run.sh; 50 prompts per dataset:
+# Default inspection datasets; 5 prompts per dataset:
 bash graph_curvature/run_token_features.sh
 # Small subset of one dataset:
 TASK=longbench_lcc NUM_SAMPLES=2 bash graph_curvature/run_token_features.sh
@@ -18,7 +49,7 @@ PROMPT_FILE=/path/to/prompt.txt bash graph_curvature/run_token_features.sh
 ```
 
 The default `TASKS` are `longbench_lcc,longbench_trec,longbench_qasper,longbench_multi_news`,
-matching `run.sh`, with `NUM_SAMPLES=50` per dataset in this inspection launcher.
+with `NUM_SAMPLES=5` per dataset in this inspection launcher.
 `TASKS`, `TASK`, `NUM_SAMPLES`, and `MAX_LENGTH` accept the same overrides.
 Prompts use the same `test_docs()` order and `doc_to_text()` rendering as curvature
 calculation. The model loads once per dataset; prompts stream one at a time, each
@@ -73,6 +104,31 @@ feature width. `CPU_THREADS=32` controls CPU parallelism in the launcher.
 ## Curvature calculation
 
 Compute one final curvature per head and key token along `layer_input -> v_proj -> Att_out -> o_proj`, using the last `min(k, prompt_length)` query rows. Every prompt and every key token keeps its own score. Saved per-head rankings sort **raw curvature descending**; compression instead keeps **more negative curvature**. Scores are never minimized across tokens or prompts.
+
+Beta controls (also accepted by `run_online.sh` and `run_beta_statistics.sh`):
+
+```bash
+USE_BETA=0 bash graph_curvature/run.sh                  # beta multiplier = 1
+USE_BETA=1 BETA_NORMALIZATION=none bash graph_curvature/run.sh     # L2/sum(L2)
+USE_BETA=1 BETA_NORMALIZATION=minmax bash graph_curvature/run.sh   # existing default
+USE_BETA=1 BETA_NORMALIZATION=softmax bash graph_curvature/run.sh  # softmax(L2/sum(L2))
+```
+
+Python arguments are `--use-beta 0|1`, `--beta-normalization none|minmax|softmax|exp`,
+and `--beta-temperature T` (`BETA_TEMPERATURE`, default `1.0`, positive and finite).
+Softmax computes `softmax(beta / T)`; smaller T concentrates weights and larger T
+makes them more uniform. Temperature affects only softmax.
+First compute `beta = L2 / sum(L2)` across all prompt tokens including token 0,
+separately per layer. Then keep beta unchanged (`none`), apply min-max as before
+(`minmax`), apply `softmax(beta)` (`softmax`), or use `exp(beta)` without dividing
+by the sum (`exp`). The beta-statistics launcher defaults to `exp` and includes token 0.
+All-zero L2 norms give a zero
+base beta; min-max still maps equal values to 1 and softmax gives uniform values.
+Softmax sums to 1; only min-max uses the `1e-4` minimum floor. Disabling beta skips
+norm calculation. Both settings are recorded and checked before resuming a run;
+version-8 runs without these fields use the existing enabled/min-max defaults.
+The `beta_base` setting prevents resuming earlier raw-L2 `none`/`softmax` scores
+under this corrected definition; use a new output directory for those runs.
 
 `run.sh` defaults to `LAST_K=1 QUERY_AGGREGATION=attention_mean`, using each head's original final A row unchanged and calculating and saving fresh scores (`RUN_CALCULATION=1 SAVE_CURVATURE=1 EVALUATE=0`). With one selected row, `attention_mean` passes it through without averaging across queries or heads. The Python CLI has the same row-selection defaults.
 
@@ -161,7 +217,7 @@ RUN_CALCULATION=1 EVALUATE=0 OUTPUT_DIR=logs/graph_curvature/my_last32_mean_run 
 bash graph_curvature/run.sh
 ```
 
-That legacy run contains **0.9-quantile, algorithm-version-1** curvature. New calculations use **0.70, version 7**. Version 7 leaves zero-attention curvature undefined and supports shared mean/min calculation. Comparison-only mode can evaluate older runs and records their original quantile/version. Resuming calculation requires matching versions so corrected OT results are not mixed with older files.
+That legacy run contains **0.9-quantile, algorithm-version-1** curvature. New calculations use **version 9**, including beta and normal curvature calculation for token 0. Comparison-only mode can evaluate older runs and records their original quantile/version. Resuming calculation requires matching versions and beta settings so different scores are not mixed.
 
 The launcher comparison is an uncompressed baseline plus `curvature_min`, `curvature_second_min`, `curvature_mean`, `SnapKVPress`, `ExpectedAttentionPress`, and `PyramidKVPress`, at removal ratios `0.3,0.5,0.7,0.9`. Configure `PRESSES`, `COMPRESSION_RATIOS`, and optional `MAX_NEW_TOKENS` in the launcher, or `--methods`, `--compression-ratios`, and `--max-new-tokens` in the standalone evaluator. Generation is greedy, with the saved seed and the task's generation cap unless overridden.
 
@@ -185,14 +241,30 @@ Curvature variants use **the saved or online aggregated curvature**, with the qu
 
 The direct `curvature_min`, `curvature_second_min`, and `curvature_mean` methods **remove the highest raw-curvature tokens first** and retain the lowest-curvature tokens. After taking minimum, second minimum, or finite-only mean across query heads for each token, kvpress receives the negative of that reduced curvature because its top-k operation selects tokens to keep. The same token scores are shared by all KV heads without copying them. The second minimum counts tied values separately and requires two finite heads. The stored per-head descending `curvature_ranking` is not used for the cross-head reduction. Each layer's score file is memory-mapped on CPU when needed; full model attention matrices are not retained.
 
-Set `CURVATURE_RANKING=model` (CLI: `--curvature-ranking model`) to rank those reduced scores jointly over all layers for each prompt. Layers can retain different numbers of tokens, including zero. The total retained budget remains `num_layers * max(1, int(prompt_length * (1 - removal_ratio)))`, matching the existing comparison methods and integer rounding. No minimum is imposed on individual layers. Equal scores prefer earlier layers, then earlier tokens; undefined scores have lowest retention priority. The default `layer` mode and the allocation/pooling/window/sink policies of other methods, including curvature-scored variants, remain unchanged. `comparison.json` records the ranking mode and the direct methods it applies to.
+Restrict KV eviction to a layer interval, leaving other layers' full caches intact:
+
+```bash
+PRUNE_LAYER_START=4 PRUNE_LAYER_END=12 bash graph_curvature/run_eval.sh
+```
+
+Indices are zero-based; the start is inclusive and the end is exclusive (layers
+4–11 above). Defaults select every model layer. Python arguments are
+`--prune-layer-start` and `--prune-layer-end`; these controls also work with
+`run.sh` evaluation and `run_online.sh`. They are separate from `LAYER_START` /
+`LAYER_END`, which control curvature calculation. Saved scores need to cover only
+the pruning interval. The baseline keeps every layer intact. All methods share
+the same total KV budget within the interval; PyramidKV distributes its budget
+over just those layers. `comparison.json` records both calculation and pruning
+bounds, and physical cache verification includes untouched layers at full length.
+
+Set `CURVATURE_RANKING=model` (CLI: `--curvature-ranking model`) to rank those reduced scores jointly over the selected pruning layers for each prompt. Layers can retain different numbers of tokens. The selected layers' total retained budget is `selected_layer_count * max(1, int(prompt_length * (1 - removal_ratio)))`, matching the existing comparison methods and integer rounding. Token 0 is always retained in each selected layer. Equal scores prefer earlier layers, then earlier tokens; undefined scores have lowest retention priority. The default `layer` mode and the allocation/pooling/window/sink policies of other methods, including curvature-scored variants, remain unchanged. `comparison.json` records the ranking mode and the direct methods it applies to.
 
 ```bash
 CURVATURE_RANKING=model PRESSES=curvature_min,curvature_mean \
 bash graph_curvature/run_eval.sh
 ```
 
-Full-model ranking retains only one CPU score per layer/token while ranking. Saved-score evaluation builds the selection before compressing the first layer and still compresses caches as each layer finishes. Online evaluation computes each layer's curvature once, waits for the final layer's scores, then compresses all caches before decoding; its peak prefill memory therefore includes the full uncompressed KV cache. It does not copy full caches or retain full-model curvature operations. Generated tokens remain uncompressed in both modes.
+Model-wide ranking retains only one CPU score per selected layer/token while ranking. Saved-score evaluation builds the selection before compressing the first selected layer and still compresses caches as each layer finishes. Online evaluation computes each selected layer's curvature once, waits for the final selected layer's scores, then compresses those caches before continuing. With the default all-layer range, peak prefill memory therefore includes the full uncompressed KV cache. It does not copy full caches or retain full-model curvature operations. Generated tokens remain uncompressed in both modes.
 
 Every method uses the same first N task documents. New runs do not save `prompts.pt`; evaluation reconstructs tokenization from the recorded task/settings and checks token counts. Exact identity assumes the cached dataset and tokenizer are unchanged. Existing runs that contain `prompts.pt` can still use their saved token IDs and prompt-text hashes. Prompts are never silently truncated for evaluation: the prompt plus generation must fit the model context.
 
@@ -209,6 +281,7 @@ Offline calculation moves model layers one at a time onto `DEVICE=cuda:0`; onlin
 ## Graph and transport definition / 图和传输定义
 
 - `layer_input` is the normalized input actually passed to the V projection. For key token `s`, incoming neighbor probabilities use **only `layer_input[0, s]`**.
+- Beta uses each token's **raw decoder layer input before input normalization**, matching the token-feature reports. Include token 0, compute float32 L2 norms, and divide by their sum to form base beta. By default, min-max normalize base beta across all prompt tokens to `(0, 1]`: larger norms give larger beta, the maximum is 1, and the minimum is floored at `1e-4`. Equal norms (including all-zero inputs) use beta 1 in min-max mode. `BETA_NORMALIZATION=none` keeps `L2/sum(L2)`; `softmax` applies `softmax(L2/sum(L2))`. `USE_BETA=0` uses multiplier 1 instead. One beta per token is shared across heads and selected query rows; causal prefixes do not renormalize it. Norms are computed in blocks, retaining only one CPU scalar per token.
 - Outgoing neighbor candidates are **all features of the relevant query's `o_proj` output**, across all heads: the final query for attention-first modes, or the individual query for curvature-first modes.
 - V and O projection costs remain independent FC matrices, `C_v = 1 / abs(W_v.T)` and `C_o = 1 / abs(W_o.T)`. Zero weights have infinite cost. The current attention cost is independently `c[h,s] = 1 / abs(A_selected[h,s])`, using either an individual row or the reduced attention values.
 - Use the **0.70 quantile**: keep positive probabilities strictly above their 70th percentile (approximately the largest 30%), then renormalize the retained neighbor mass to `1-alpha`. The existing normalization, tie, and empty-neighbor behavior is retained. The quantile is applied over all input/output candidate features, not separately per head.
@@ -243,8 +316,10 @@ source center U_h   D_U_h,O(s)                c[h,s]
 `D_X,U_h` and `D_U_h,O(s)` are shortest distances to/from the source feature set in that same feature graph. Solve `W1 = OT(mu_s, nu, cost)` once per A entry and compute:
 
 ```text
-curvature[h,s] = (1 - W1 / c[h,s]) / (1 - alpha)
+curvature[h,s] = (1 - W1 * beta[s] / c[h,s]) / (1 - alpha)
 ```
+
+Token 0 participates in beta normalization, OT, curvature aggregation, saved rankings, and calculation summaries like every other token. Its curvature is measured normally and is no longer overwritten with a protection sentinel. Zero or invalid attention edges remain undefined (`NaN`), including at token 0. Algorithm version 9 prevents resuming calculations with older token-0 behavior. The separate KV-compression policy still protects token 0 by assigning it `+inf` importance.
 
 With `alpha=0` and nonempty neighbor sets, only `D_XO(s)` contributes to OT. Its transport distance is shared across heads and solved once per key token; each head still gets its own curvature using its own `c[h,s]`.
 
@@ -280,7 +355,24 @@ Zero attention connections have no curvature (`NaN`) and are skipped by OT. Nonf
 
 每个文件保存一个 layer、一个 prompt 的聚合 A、对应曲率和 token 排序，形状为 `[query_heads, key_tokens]`，并保存选中的原始 A 行。无有效曲率时为 `NaN`，排序末尾以 `-1` 标记；相同曲率按 token 原顺序排列。
 
-`analysis/layer_NNN_A_summary.txt` keeps separate curvature summaries for every prompt. Its overall section pools cost means, neighbor counts, and score counts only; it does not reduce prompt score tensors. `prev`, `cur`, and `next` cost means refer to V projection, A coefficients, and O projection respectively. Neighbor counts exclude center nodes. `total_edges` counts final head/token scores; in curvature-first modes, `edge_evaluations` counts evaluated finite A edges across the selected rows.
+`analysis/layer_NNN_A_summary.txt` keeps separate curvature summaries for every prompt. Its overall section pools cost means, neighbor counts, and score counts only; it does not reduce prompt score tensors. `prev`, `cur`, and `next` cost means refer to V projection, A coefficients, and O projection respectively. Neighbor counts exclude center nodes. New curvature summaries and `total_edges` include token 0; in curvature-first modes, `edge_evaluations` counts evaluated finite A edges across the selected rows. Previously saved summaries keep their original counts.
+
+## Saved curvature token profiles
+
+```bash
+python graph_curvature/plot_curvature_distribution.py RUN_DIR --seed 29
+```
+
+This separate CPU-only script randomly selects two prompts present in every layer
+and writes `analysis/curvature_distribution/prompt_NNNNN/layer_NNN_curvature.png`.
+Each figure plots original token indices against the minimum, second minimum,
+and finite-only mean across heads in three separate panels.
+Token 0 is excluded before plotting or reduction; undefined scores leave gaps.
+Every remaining token is plotted, without smoothing or binning. The default axis
+is linear; `--yscale symlog` supports a wider curvature range. `--num-prompts`,
+`--seed`, and `--output-dir` are configurable. `selection.json` records the sampled
+prompts and settings. Only one layer file is memory-mapped at a time; no model,
+GPU, or curvature computation is needed.
 
 ## Validation / 验证
 

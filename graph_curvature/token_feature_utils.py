@@ -5,6 +5,62 @@ from pathlib import Path
 import torch
 
 
+BETA_BASE = "l2_over_sum"
+
+
+def saved_beta_settings(settings):
+    """Resolve beta metadata, preserving the meaning of older saved scores."""
+    use_beta = settings.get("use_beta", int(settings.get("curvature_algorithm_version", 1) >= 8))
+    normalization = settings.get("beta_normalization", "minmax")
+    return {
+        "use_beta": use_beta,
+        "beta_normalization": normalization,
+        "beta_temperature": settings.get("beta_temperature", 1.0),
+        "beta_base": settings.get("beta_base", BETA_BASE if not use_beta or
+                                  normalization == "minmax" else "raw_l2"),
+    }
+
+
+@torch.no_grad()
+def token_feature_beta(features, block_size=128, eps=1e-4, *, use_beta=True,
+                       normalization="minmax", include_token0=True, temperature=1.0):
+    """Beta from raw decoder inputs, including token 0 by default.
+
+    Always divide float32 L2 norms by their sum first, then optionally apply
+    min-max (default), softmax, or exp. Equal norms use beta=1 in min-max mode;
+    eps floors min-max minima. Disabling beta returns 1 for included tokens.
+    Retain only one CPU scalar per token, including during online collection.
+    Softmax uses beta / temperature; temperature must be positive and finite.
+    """
+    if not 0 < temperature < float("inf"):
+        raise ValueError("Beta temperature must be positive and finite")
+    start_index = 0 if include_token0 else 1
+    beta = torch.zeros(len(features), dtype=torch.float32)
+    if not use_beta:
+        beta[start_index:] = 1
+        return beta
+    for start in range(start_index, len(features), block_size):
+        block = features[start:start + block_size].detach().to(dtype=torch.float32)
+        beta[start:start + block_size] = torch.linalg.vector_norm(block, dim=-1).cpu()
+    if len(beta) > start_index:
+        weights = beta[start_index:]
+        weights.div_(weights.sum().clamp_min(torch.finfo(weights.dtype).tiny))
+        if normalization == "softmax":
+            weights.div_(temperature)
+            weights.copy_(weights.softmax(dim=0))
+        elif normalization == "exp":
+            weights.exp_()
+        elif normalization == "minmax":
+            minimum, maximum = weights.aminmax()
+            if maximum > minimum:
+                weights.sub_(minimum).div_(maximum - minimum).clamp_min_(eps)
+            else:
+                weights.fill_(1.0)
+        elif normalization != "none":
+            raise ValueError(f"Unknown beta normalization: {normalization}")
+    return beta
+
+
 def token_feature_statistics(features, block_size=128):
     """Summarize [tokens, features] in float32; median averages the middle pair."""
     mean = features.mean(dim=-1)

@@ -2,6 +2,9 @@ import math
 import torch
 import torch.nn.functional as F
 
+from graph_curvature.token_feature_utils import token_feature_beta
+
+
 def scaled_dot_product_attention(
     query, key, value,
     attn_mask=None,
@@ -56,6 +59,7 @@ def scaled_dot_product_attention(
         query_positions = torch.arange(L - q_last.shape[-2], L, device=query.device)
         future = torch.arange(S, device=query.device)[None, :] > query_positions[:, None]
         scores.masked_fill_(future, float("-inf"))
+        
     A_last = torch.softmax(
         scores, dim=-1, dtype=torch.float32
     ).to(query.dtype)
@@ -151,7 +155,8 @@ def _store_operation(op_bank, name, node, dtype=None):
 
 
 @torch.no_grad()
-def collect_layer_data(layer, x, attention_mask, position_ids, model, operation_dtype=None, last_k=1):
+def collect_layer_data(layer, x, attention_mask, position_ids, model, operation_dtype=None, last_k=1,
+                       use_beta=True, beta_normalization="minmax", beta_temperature=1.0):
     """Run one decoder layer; retain only the CPU values needed for A curvature.
 
     layer_input keeps all key tokens; V keeps only selected rows for head dimensions.
@@ -162,7 +167,9 @@ def collect_layer_data(layer, x, attention_mask, position_ids, model, operation_
     if getattr(layer.self_attn, "sliding_window", None) is not None:
         raise NotImplementedError("The curvature collector supports full attention, not sliding-window attention")
     
-    operations = {}
+    operations = {"beta": token_feature_beta(x[0], use_beta=use_beta,
+                                            normalization=beta_normalization,
+                                            temperature=beta_temperature)}
     
     x_norm = layer.input_layernorm(x)
     _store_operation(operations, "layer_input", x_norm, operation_dtype)

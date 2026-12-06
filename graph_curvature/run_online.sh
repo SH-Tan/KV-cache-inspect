@@ -19,6 +19,9 @@ TASKS="${TASKS:-${TASK:-longbench_lcc}}"
 NUM_SAMPLES="${NUM_SAMPLES:-50}"
 MAX_LENGTH="${MAX_LENGTH:-}"
 ALPHA="${ALPHA:-0.0}"
+USE_BETA="${USE_BETA:-1}"
+BETA_NORMALIZATION="${BETA_NORMALIZATION:-minmax}"
+BETA_TEMPERATURE="${BETA_TEMPERATURE:-1.0}"  # Used only by softmax
 WORKERS="${WORKERS:-48}"
 SEED="${SEED:-29}"
 LOCAL_FILES_ONLY="${LOCAL_FILES_ONLY:-1}"
@@ -27,6 +30,8 @@ SAVE_CURVATURE="${SAVE_CURVATURE:-0}"
 SCORE_SOURCE="${SCORE_SOURCE:-curvature}"
 CURVATURE_REDUCTION="${CURVATURE_REDUCTION:-min}"
 CURVATURE_RANKING="${CURVATURE_RANKING:-layer}"  # model shares the direct curvature budget across layers.
+PRUNE_LAYER_START="${PRUNE_LAYER_START:-0}"
+PRUNE_LAYER_END="${PRUNE_LAYER_END:-}"
 OUTPUT_DIR="${OUTPUT_DIR:-$REPO_DIR/logs/graph_curvature/$(date +%Y%m%d_%H%M%S)_online}"
 EVALUATION_OUTPUT_DIR="${EVALUATION_OUTPUT_DIR:-}"
 PRESSES="${PRESSES:-curvature_min,curvature_second_min,SnapKVPress,ExpectedAttentionPress,PyramidKVPress}"
@@ -41,6 +46,9 @@ export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
 
 flags=()
+if [ -n "$PRUNE_LAYER_END" ]; then
+  flags+=(--prune-layer-end "$PRUNE_LAYER_END")
+fi
 if [ "$LOCAL_FILES_ONLY" = 1 ]; then
   flags+=(--local-files-only)
   export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
@@ -76,6 +84,9 @@ for task in "${task_names[@]}"; do
     --dtype "$DTYPE" --curvature-dtype "$CURVATURE_DTYPE" \
     --task "$task" --num-samples "$NUM_SAMPLES" \
     --alpha "$ALPHA" --workers "$WORKERS" --seed "$SEED" \
+    --use-beta "$USE_BETA" --beta-normalization "$BETA_NORMALIZATION" \
+    --beta-temperature "$BETA_TEMPERATURE" \
+    --prune-layer-start "$PRUNE_LAYER_START" \
     --save-curvature "$SAVE_CURVATURE" --score-source "$SCORE_SOURCE" \
     --curvature-reduction "$CURVATURE_REDUCTION" \
     --curvature-ranking "$CURVATURE_RANKING" \
