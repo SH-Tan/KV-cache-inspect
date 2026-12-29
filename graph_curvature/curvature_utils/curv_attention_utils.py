@@ -46,6 +46,20 @@ def _get_a_head_costs(operations, device="cpu"):
     return head_costs, head_costs_np, valid_heads
 
 
+def _normalize_a_head_costs(costs, valid_heads, prev_stats, next_stats):
+    """Scale the private CPU copy once so path costs and OT use identical edges."""
+    if not prev_stats['count'] or not next_stats['count'] or not valid_heads.any():
+        return
+    target_mean = (prev_stats['sum'] / prev_stats['count'] +
+                   next_stats['sum'] / next_stats['count']) / 2
+    if target_mean > 0:
+        current_mean = costs.mean(where=valid_heads, dtype=np.float64)
+        np.multiply(costs, target_mean / current_mean, out=costs, dtype=np.float64)
+        # Underflowed edges must not become zero-cost shortcuts.
+        costs[costs == 0] = np.inf
+        np.isfinite(costs, out=valid_heads)
+
+
 def _build_a_head_path_costs(
     prev_dist, next_dist, head_costs, head_dim,
     prev_active, next_active, chunk_k=256, chunk_p=256,

@@ -19,6 +19,8 @@ TASKS="${TASKS:-${TASK:-longbench_lcc}}"
 NUM_SAMPLES="${NUM_SAMPLES:-50}"
 MAX_LENGTH="${MAX_LENGTH:-}"
 ALPHA="${ALPHA:-0.0}"
+ATTENTION_SOFTMAX="${ATTENTION_SOFTMAX:-1}"  # 1=after softmax, 0=before softmax
+NORMALIZE_COST="${NORMALIZE_COST:-0}"
 USE_BETA="${USE_BETA:-1}"
 BETA_NORMALIZATION="${BETA_NORMALIZATION:-minmax}"
 BETA_TEMPERATURE="${BETA_TEMPERATURE:-1.0}"  # Used only by softmax
@@ -84,6 +86,7 @@ for task in "${task_names[@]}"; do
     --dtype "$DTYPE" --curvature-dtype "$CURVATURE_DTYPE" \
     --task "$task" --num-samples "$NUM_SAMPLES" \
     --alpha "$ALPHA" --workers "$WORKERS" --seed "$SEED" \
+    --attention-softmax "$ATTENTION_SOFTMAX" --normalize-cost "$NORMALIZE_COST" \
     --use-beta "$USE_BETA" --beta-normalization "$BETA_NORMALIZATION" \
     --beta-temperature "$BETA_TEMPERATURE" \
     --prune-layer-start "$PRUNE_LAYER_START" \

@@ -13,9 +13,11 @@ def scaled_dot_product_attention(
     scale=None,
     enable_gqa=False,
     last_k=1,
+    attention_softmax=True,
 ):
     """Return attention output and the last-k attention rows.
 
+    attention_softmax selects post-softmax or pre-softmax rows for curvature.
     Supports full causal prefill (L=S) and single-token decoding (L=1).
     A_last shape: [batch, query_heads, min(last_k, query_length), key_length].
     Assumes the decoding query is the latest token.
@@ -60,9 +62,10 @@ def scaled_dot_product_attention(
         future = torch.arange(S, device=query.device)[None, :] > query_positions[:, None]
         scores.masked_fill_(future, float("-inf"))
         
-    A_last = torch.softmax(
-        scores, dim=-1, dtype=torch.float32
-    ).to(query.dtype)
+    if attention_softmax or L == 1:
+        A_last = torch.softmax(
+            scores, dim=-1, dtype=torch.float32
+        ).to(query.dtype)
 
     if L == 1:
         # Decoding: one query, no need for a full attention operation.
@@ -79,6 +82,11 @@ def scaled_dot_product_attention(
             scale=scale_factor,
         )
 
+    if not attention_softmax:
+        # Keep masked positions as absent edges for the existing calculation.
+        A_last = scores.masked_fill_(
+            ~torch.isfinite(scores) | (scores == torch.finfo(scores.dtype).min), 0,
+        )
     return attn_output, A_last
 
 
@@ -156,7 +164,8 @@ def _store_operation(op_bank, name, node, dtype=None):
 
 @torch.no_grad()
 def collect_layer_data(layer, x, attention_mask, position_ids, model, operation_dtype=None, last_k=1,
-                       use_beta=True, beta_normalization="minmax", beta_temperature=1.0):
+                       use_beta=True, beta_normalization="minmax", beta_temperature=1.0,
+                       attention_softmax=True):
     """Run one decoder layer; retain only the CPU values needed for A curvature.
 
     layer_input keeps all key tokens; V keeps only selected rows for head dimensions.
@@ -198,6 +207,7 @@ def collect_layer_data(layer, x, attention_mask, position_ids, model, operation_
         is_causal=attention_mask is None,
         scale=getattr(layer.self_attn, "scaling", None),
         last_k=last_k,
+        attention_softmax=attention_softmax,
     )
     attn_context = _merge_heads(attn_output)
     _store_operation(operations, "A", attention)

@@ -53,6 +53,10 @@ def parse_args():
     parser.add_argument("--layer-start", type=int, default=0)
     parser.add_argument("--layer-end", type=int, help="Exclusive layer index; defaults to all layers")
     parser.add_argument("--alpha", type=float, default=0.0)
+    parser.add_argument("--attention-softmax", type=int, choices=(0, 1), default=1,
+                        help="Curvature attention values: 1=after softmax (default), 0=before softmax")
+    parser.add_argument("--normalize-cost", type=int, choices=(0, 1), default=0,
+                        help="Scale the mean attention cost to the average of the V and O cost means")
     parser.add_argument("--use-beta", type=int, choices=(0, 1), default=1)
     parser.add_argument("--beta-normalization", choices=("none", "minmax", "softmax", "exp"), default="minmax",
                         help="Optional normalization after L2/sum(L2), across all tokens including token 0")
@@ -73,6 +77,8 @@ def parse_args():
     parser.add_argument("--max-new-tokens", type=int, help="Evaluation generation cap; defaults to the task setting")
     parser.add_argument("--online-compression", action="store_true", help="Calculate and compress during prefill, then decode and score")
     parser.add_argument("--save-curvature", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--log-only", action="store_true",
+                        help="Rebuild offline layer summaries without solving or saving curvature")
     parser.add_argument("--score-source", choices=("native", "curvature"), default="native")
     parser.add_argument("--curvature-reduction", choices=("min", "mean"), default="mean")
     parser.add_argument("--curvature-ranking", choices=("layer", "model"), default="layer",
@@ -93,6 +99,10 @@ def parse_args():
         parser.error("--beta-temperature must be positive and finite")
     if args.max_length is not None and args.max_length < 1:
         parser.error("--max-length must be positive")
+    if args.log_only:
+        if args.evaluate or args.online_compression:
+            parser.error("--log-only is for offline summaries without evaluation")
+        args.save_curvature = 0
     if args.evaluate and not args.online_compression and not args.save_curvature:
         parser.error("Offline evaluation requires --save-curvature 1; use --online-compression otherwise")
     if args.online_compression and args.query_aggregation == "curvature_both":
@@ -149,6 +159,7 @@ def calculate_layer_curvature(model, layer_id, inputs, args):
             last_k=args.last_k,
             use_beta=args.use_beta and calculate, beta_normalization=args.beta_normalization,
             beta_temperature=args.beta_temperature,
+            attention_softmax=args.attention_softmax,
         )
         inputs[sample_idx] = hidden_out.cpu()
         del hidden_out
@@ -158,32 +169,43 @@ def calculate_layer_curvature(model, layer_id, inputs, args):
 
         beta_stats = _summarize_beta(operations['beta'])
         missing = {}
+        refresh = []
         for mode, output in outputs.items():
             path = output / f"layer_{layer_id:03d}" / f"prompt_{sample_idx:05d}.pt"
-            if args.save_curvature and path.exists():
+            if (args.save_curvature or args.log_only) and path.exists():
                 saved = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
                 if saved['token_count'] != hidden.shape[1]:
                     raise ValueError(f"Saved curvature prompt length changed: {path}")
-                record = saved["metrics"] | {
-                    "beta": beta_stats,
-                    "curvature": _summarize_curvatures(saved["curvature_scores"]["A"]),
-                }
+                record = saved["metrics"] | {"beta": beta_stats}
+                if "curvature" not in record:
+                    record["curvature"] = _summarize_curvatures(saved["curvature_scores"]["A"])
                 prompt_records[mode].append(record)
-                print(f"Reusing {path}", flush=True)
+                if "m2" not in record["costs"]["cur"]:
+                    refresh.append(record)
+                if not args.log_only:
+                    print(f"Reusing {path}", flush=True)
                 del saved
             else:
                 missing[mode] = path
-        if not missing:
+        if not missing and not refresh:
             del operations
             continue
         if layer_cache is None:
             layer_cache = build_a_layer_cache(model, layer_id, args.compute_device)
 
+        log_only = args.log_only or not missing
         curvature, metrics = compute_a_curvature(
             operations, layer_cache, alpha=args.alpha, device=args.compute_device,
-            workers=args.workers,
-            query_aggregation="curvature_both" if len(missing) == 2 else next(iter(missing)),
+            workers=args.workers, normalize_cost=args.normalize_cost, log_only=log_only,
+            query_aggregation=next(iter(missing)) if len(missing) == 1 else args.query_aggregation,
         )
+        for record in refresh:
+            record["costs"] = metrics["costs"]
+        if log_only:
+            for mode in missing:
+                prompt_records[mode].append(metrics | {'query_aggregation': mode, 'beta': beta_stats})
+            del operations
+            continue
         curvatures = curvature if len(missing) == 2 else {next(iter(missing)): curvature}
         for mode, scores in curvatures.items():
             record = metrics | {'query_aggregation': mode, 'beta': beta_stats,
@@ -198,6 +220,8 @@ def calculate_layer_curvature(model, layer_id, inputs, args):
         if records:
             log_path = outputs[mode] / "analysis" / f"layer_{layer_id:03d}_A_summary.txt"
             write_curvature_summary(log_path, prompt_tokens, records)
+            if args.log_only:
+                print(f"Saved {log_path}", flush=True)
 
 
 def calculate_curvature(model, inputs, args):
@@ -242,10 +266,12 @@ def calculate_or_reuse(args):
         if settings_path.exists():
             previous = json.loads(settings_path.read_text())
             previous.update(saved_beta_settings(previous))
+            previous.setdefault("attention_softmax", 1)
+            previous.setdefault("normalize_cost", 0)
             for key in ("model_path", "tokenizer_path", "task", "num_samples", "max_length", "dtype",
                         "curvature_dtype", "alpha", "seed", "layer_start", "layer_end", "neighbor_keep_quantile",
                         "curvature_algorithm_version", "last_k", "query_aggregation", "use_beta", "beta_normalization",
-                        "beta_base", "beta_temperature"):
+                        "beta_base", "beta_temperature", "attention_softmax", "normalize_cost"):
                 if previous.get(key) != settings[key]:
                     raise ValueError(f"Cannot reuse curvature with changed {key}: {previous.get(key)} -> {settings[key]}. "
                                      "Use a new output directory, or evaluate the existing scores with "

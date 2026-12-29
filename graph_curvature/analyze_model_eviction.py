@@ -2,7 +2,6 @@
 """Summarize model-level eviction and each layer's saved curvature distribution."""
 
 import argparse
-import csv
 import json
 from pathlib import Path
 import sys
@@ -24,27 +23,12 @@ def count_eviction(scores, ratio):
             for importance, kept in zip(scores, indices)]
 
 
-def save_prompt_average(layers, ratios, totals, fraction_sums, prompt_count, output_dir):
-    """Save mean counts and fractions, giving each prompt equal weight."""
+def save_prompt_average(layers, ratios, fraction_sums, prompt_count, output_dir):
+    """Plot mean eviction fractions, giving each prompt equal weight."""
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.ticker import MaxNLocator, MultipleLocator
 
-    with (output_dir / "layer_summary_prompt_average.csv").open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=[
-            "compression_ratio", "layer_id", "prompt_count", "mean_prompt_tokens",
-            "mean_kept_tokens", "mean_evicted_tokens", "mean_eviction_fraction",
-        ])
-        writer.writeheader()
-        for ratio in ratios:
-            for offset, (layer, (kept, evicted)) in enumerate(zip(layers, totals[ratio])):
-                writer.writerow(dict(
-                    compression_ratio=ratio, layer_id=layer, prompt_count=prompt_count,
-                    mean_prompt_tokens=(kept + evicted) / prompt_count,
-                    mean_kept_tokens=kept / prompt_count,
-                    mean_evicted_tokens=evicted / prompt_count,
-                    mean_eviction_fraction=fraction_sums[ratio][offset] / prompt_count,
-                ))
     figure = Figure(figsize=(11, 5.5), layout="constrained")
     FigureCanvasAgg(figure)
     axis = figure.subplots()
@@ -123,11 +107,8 @@ def analyze_run(run_dir, ratios, output_dir, layer_start=None, layer_end=None, b
         raise ValueError("Requested layers must be covered by the saved curvature run")
     layers = range(start, end)
     scorer = SavedCurvaturePress(curvature_dir=run_dir, reduction="min")
-    totals = {ratio: [[0, 0] for _ in layers] for ratio in ratios}
     fraction_sums = {ratio: [0.0 for _ in layers] for ratio in ratios}
     output_dir.mkdir(parents=True, exist_ok=True)
-    layer_fields = ["compression_ratio", "layer_id", "total_tokens", "kept_tokens",
-                    "evicted_tokens", "eviction_fraction"]
     bounds = [float("inf"), -float("inf")]
     with TemporaryDirectory(prefix="curvature_", dir=output_dir) as temporary:
         directory = Path(temporary)
@@ -146,8 +127,6 @@ def analyze_run(run_dir, ratios, output_dir, layer_start=None, layer_end=None, b
             for ratio in ratios:
                 counts = count_eviction(scores, ratio)
                 for offset, (kept, evicted) in enumerate(counts):
-                    totals[ratio][offset][0] += kept
-                    totals[ratio][offset][1] += evicted
                     fraction_sums[ratio][offset] += evicted / length
             del scores
             if (prompt + 1) % 10 == 0 or prompt + 1 == settings["prompt_count"]:
@@ -155,23 +134,12 @@ def analyze_run(run_dir, ratios, output_dir, layer_start=None, layer_end=None, b
         save_curvature_distribution(directory, layers, settings["prompt_count"],
                                     bounds, output_dir, bins)
 
-    with (output_dir / "layer_summary.csv").open("w", newline="") as summary_file:
-        writer = csv.DictWriter(summary_file, fieldnames=layer_fields)
-        writer.writeheader()
-        for ratio in ratios:
-            for layer, (kept, evicted) in zip(layers, totals[ratio]):
-                writer.writerow(dict(
-                    compression_ratio=ratio, layer_id=layer, total_tokens=kept + evicted,
-                    kept_tokens=kept, evicted_tokens=evicted,
-                    eviction_fraction=evicted / (kept + evicted),
-                ))
-    save_prompt_average(layers, ratios, totals, fraction_sums, settings["prompt_count"], output_dir)
+    save_prompt_average(layers, ratios, fraction_sums, settings["prompt_count"], output_dir)
     metadata = dict(
         curvature_dir=str(run_dir.resolve()), method="curvature_min", curvature_ranking="model",
         compression_ratios=ratios, layer_ids=list(layers), prompt_count=settings["prompt_count"],
         budget="selected_layer_count * compute_n_kept(prompt_length, compression_ratio), per prompt",
         eviction_fraction="evicted / all original tokens in that layer, including protected token 0",
-        summary="sum evicted tokens / sum original tokens across prompts (token weighted)",
         prompt_average="mean(evicted_tokens / prompt_length) across prompts; each prompt has equal weight",
         ties="earlier layer, then earlier token retained first",
         nonfinite="finite head minimum; token 0 protected (-inf curvature); undefined tokens evicted first (+inf curvature)",
@@ -181,7 +149,7 @@ def analyze_run(run_dir, ratios, output_dir, layer_start=None, layer_end=None, b
         statistics="exact pooled token statistics, not averages of prompt statistics",
     )
     (output_dir / "settings.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    print(f"Saved total and prompt-average eviction summaries and plots to {output_dir}")
+    print(f"Saved prompt-average eviction and curvature plots to {output_dir}")
 
 
 def main():

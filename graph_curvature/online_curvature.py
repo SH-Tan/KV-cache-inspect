@@ -76,7 +76,10 @@ class OnlineCurvature:
             query_positions = torch.arange(length - rows, length, device=keys.device)
             future = torch.arange(length, device=keys.device)[None, :] > query_positions[:, None]
             logits.masked_fill_(future, -torch.inf)
-        attention = logits.softmax(dim=-1, dtype=torch.float32).to(query.dtype)
+        if self.settings.get("attention_softmax", 1):
+            attention = logits.softmax(dim=-1, dtype=torch.float32).to(query.dtype)
+        else:
+            attention = logits.masked_fill_(~torch.isfinite(logits), 0)
         dtype = curvature_torch_dtype()
         attn_out, projected = self.projection
         self.projection = None
@@ -94,6 +97,7 @@ class OnlineCurvature:
         curvature, metrics = compute_a_curvature(
             operations, layer_cache, alpha=self.settings["alpha"],
             device=self.settings["compute_device"], workers=self.settings["workers"],
+            normalize_cost=self.settings.get("normalize_cost", 0),
             query_aggregation=self.settings.get("query_aggregation", "attention_mean"),
         )
         if self.settings["save_curvature"]:

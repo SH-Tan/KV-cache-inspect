@@ -11,7 +11,7 @@ MODEL_PATH="${MODEL_PATH:-ibm-granite/granite-3.3-2b-instruct}"
 TOKENIZER_PATH="${TOKENIZER_PATH:-$MODEL_PATH}"
 CACHE_DIR="${CACHE_DIR:-$REPO_DIR/llm_weights}"
 # Select physical GPU 0 or 1 here, or set GPU when launching.
-GPU="${GPU:-1}"
+GPU="${GPU:-0}"
 DEVICE="cuda:0"  # CUDA_VISIBLE_DEVICES maps the selected GPU to this local index.
 COMPUTE_DEVICE="${COMPUTE_DEVICE:-cpu}"
 DTYPE="${DTYPE:-auto}"
@@ -24,9 +24,11 @@ MAX_LENGTH="${MAX_LENGTH:-}"
 LAYER_START="${LAYER_START:-0}"
 LAYER_END="${LAYER_END:-}"
 ALPHA="${ALPHA:-0.9}"
-USE_BETA="${USE_BETA:-1}"
+ATTENTION_SOFTMAX="${ATTENTION_SOFTMAX:-1}"  # 1=after softmax, 0=before softmax
+NORMALIZE_COST="${NORMALIZE_COST:-1}"
+USE_BETA="${USE_BETA:-0}"
 # Beta normalization and curvature calculation include token 0 like every other token.
-BETA_NORMALIZATION="${BETA_NORMALIZATION:-none}"  # Applied after L2/sum(L2): none, minmax, softmax
+BETA_NORMALIZATION="${BETA_NORMALIZATION:-minmax}"  # Applied after L2/sum(L2): none, minmax, softmax
 BETA_TEMPERATURE="${BETA_TEMPERATURE:-1.0}"  # Used only by softmax
 LAST_K="${LAST_K:-1}"
 # With LAST_K=1, attention_mean passes through each head's original final A row.
@@ -37,6 +39,7 @@ SEED="${SEED:-29}"
 LOCAL_FILES_ONLY="${LOCAL_FILES_ONLY:-1}"
 TRUST_REMOTE_CODE="${TRUST_REMOTE_CODE:-0}"
 SAVE_CURVATURE="${SAVE_CURVATURE:-1}"
+LOG_ONLY="${LOG_ONLY:-0}"  # Rebuild layer summaries without calculating or writing curvature.
 OUTPUT_DIR="${OUTPUT_DIR:-$REPO_DIR/logs/graph_curvature/$(date +%Y%m%d_%H%M%S)}"
 
 case "$SAVE_CURVATURE" in
@@ -52,6 +55,11 @@ export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
 
 flags=()
+case "$LOG_ONLY" in
+  1) flags+=(--log-only) ;;
+  0) ;;
+  *) echo "LOG_ONLY must be 0 or 1" >&2; exit 2 ;;
+esac
 if [ "$LOCAL_FILES_ONLY" = 1 ]; then
   flags+=(--local-files-only)
   export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1
@@ -80,6 +88,7 @@ for task in "${task_names[@]}"; do
     --dtype "$DTYPE" --curvature-dtype "$CURVATURE_DTYPE" \
     --task "$task" --num-samples "$NUM_SAMPLES" --layer-start "$LAYER_START" \
     --alpha "$ALPHA" --workers "$WORKERS" --seed "$SEED" \
+    --attention-softmax "$ATTENTION_SOFTMAX" --normalize-cost "$NORMALIZE_COST" \
     --use-beta "$USE_BETA" --beta-normalization "$BETA_NORMALIZATION" \
     --beta-temperature "$BETA_TEMPERATURE" \
     --last-k "$LAST_K" --query-aggregation "$QUERY_AGGREGATION" \

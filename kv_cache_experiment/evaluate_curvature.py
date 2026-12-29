@@ -200,6 +200,8 @@ def evaluate_run(curvature_dir, methods=DEFAULT_METHODS, compression_ratios=DEFA
         "max_length": settings["max_length"],
         "curvature_files": "layer_{layer:03d}/prompt_{prompt:05d}.pt",
         "alpha": settings["alpha"],
+        "attention_softmax": settings.get("attention_softmax", 1),
+        "normalize_cost": settings.get("normalize_cost", 0),
         "use_beta": settings["use_beta"],
         "beta_normalization": settings["beta_normalization"],
         "beta_temperature": settings["beta_temperature"],

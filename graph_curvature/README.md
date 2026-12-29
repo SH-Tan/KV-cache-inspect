@@ -105,6 +105,12 @@ feature width. `CPU_THREADS=32` controls CPU parallelism in the launcher.
 
 Compute one final curvature per head and key token along `layer_input -> v_proj -> Att_out -> o_proj`, using the last `min(k, prompt_length)` query rows. Every prompt and every key token keeps its own score. Saved per-head rankings sort **raw curvature descending**; compression instead keeps **more negative curvature**. Scores are never minimized across tokens or prompts.
 
+`ATTENTION_SOFTMAX=1` (default) uses post-softmax attention for curvature;
+`ATTENTION_SOFTMAX=0` uses pre-softmax scores. Both `run.sh` and `run_online.sh`
+accept this setting; the Python argument is `--attention-softmax 0|1`.
+Model attention outputs and subsequent curvature calculations are unchanged.
+The setting is saved and checked when resuming; older runs default to post-softmax.
+
 Beta controls (also accepted by `run_online.sh` and `run_beta_statistics.sh`):
 
 ```bash
@@ -217,7 +223,7 @@ RUN_CALCULATION=1 EVALUATE=0 OUTPUT_DIR=logs/graph_curvature/my_last32_mean_run 
 bash graph_curvature/run.sh
 ```
 
-That legacy run contains **0.9-quantile, algorithm-version-1** curvature. New calculations use **version 9**, including beta and normal curvature calculation for token 0. Comparison-only mode can evaluate older runs and records their original quantile/version. Resuming calculation requires matching versions and beta settings so different scores are not mixed.
+That legacy run contains **0.9-quantile, algorithm-version-1** curvature. New calculations use **version 10**, which restricts projection cost statistics and normalization to retained neighbors. Comparison-only mode can evaluate older runs and records their original quantile/version. Resuming calculation requires matching versions and beta settings so different scores are not mixed.
 
 The launcher comparison is an uncompressed baseline plus `curvature_min`, `curvature_second_min`, `curvature_mean`, `SnapKVPress`, `ExpectedAttentionPress`, and `PyramidKVPress`, at removal ratios `0.3,0.5,0.7,0.9`. Configure `PRESSES`, `COMPRESSION_RATIOS`, and optional `MAX_NEW_TOKENS` in the launcher, or `--methods`, `--compression-ratios`, and `--max-new-tokens` in the standalone evaluator. Generation is greedy, with the saved seed and the task's generation cap unless overridden.
 
@@ -284,10 +290,12 @@ Offline calculation moves model layers one at a time onto `DEVICE=cuda:0`; onlin
 - Beta uses each token's **raw decoder layer input before input normalization**, matching the token-feature reports. Include token 0, compute float32 L2 norms, and divide by their sum to form base beta. By default, min-max normalize base beta across all prompt tokens to `(0, 1]`: larger norms give larger beta, the maximum is 1, and the minimum is floored at `1e-4`. Equal norms (including all-zero inputs) use beta 1 in min-max mode. `BETA_NORMALIZATION=none` keeps `L2/sum(L2)`; `softmax` applies `softmax(L2/sum(L2))`. `USE_BETA=0` uses multiplier 1 instead. One beta per token is shared across heads and selected query rows; causal prefixes do not renormalize it. Norms are computed in blocks, retaining only one CPU scalar per token.
 - Outgoing neighbor candidates are **all features of the relevant query's `o_proj` output**, across all heads: the final query for attention-first modes, or the individual query for curvature-first modes.
 - V and O projection costs remain independent FC matrices, `C_v = 1 / abs(W_v.T)` and `C_o = 1 / abs(W_o.T)`. Zero weights have infinite cost. The current attention cost is independently `c[h,s] = 1 / abs(A_selected[h,s])`, using either an individual row or the reduced attention values.
-- Use the **0.70 quantile**: keep positive probabilities strictly above their 70th percentile (approximately the largest 30%), then renormalize the retained neighbor mass to `1-alpha`. The existing normalization, tie, and empty-neighbor behavior is retained. The quantile is applied over all input/output candidate features, not separately per head.
+- The **0.85 quantile** keeps positive probabilities strictly above their 85th percentile (approximately the largest 15%), then renormalizes the retained neighbor mass to `1-alpha`. The existing tie and empty-neighbor behavior is retained. The quantile applies across all candidate features on each side.
+- For each solved attention matrix, `prev_cost_mean` uses finite V edges from the retained input features of each active key token. `next_cost_mean` uses finite O edges to the retained output features of the selected query. Each key contributes its own V rows, and the query contributes its O columns once. Summaries pool edge sums and counts across solves.
+- `NORMALIZE_COST=1` scales each attention cost matrix to a finite mean of `(prev_cost_mean + next_cost_mean) / 2` before shortest paths and curvature. Scaling is skipped if any side has no finite costs. The reported `cur_cost_mean` reflects the costs used. The offline launcher enables scaling by default.
 - Each A coefficient connects its V-head feature set to its query-head feature set. GQA maps query head `h` to V head `h // repeat`. Center masses do not depend on V or `Att_out` activation values. Distances to/from a head's feature set are shortest distances over its member features.
 
-入邻居使用当前 key token 的 `layer_input[0, s]`，出邻居候选为对应 query 的全部 O 特征。V/O 的 FC 代价与当前 A 的代价独立计算，均使用 `1 / abs(weight)`。分位点为 **0.70**，保留严格大于第 70 百分位的正概率（约前 30%），再归一化为总质量 `1-alpha`。归一化、相同值和空邻居的处理保持原样。
+入邻居使用当前 key token 的 `layer_input[0, s]`，出邻居候选为对应 query 的全部 O 特征。V/O 的 FC 代价与当前 A 的代价独立计算，均使用 `1 / abs(weight)`。分位点为 **0.85**，保留严格大于第 85 百分位的正概率（约前 15%），再归一化为总质量 `1-alpha`。日志只统计各有效 key 保留的 V 行和对应 query 保留的 O 列中的有限边代价。`NORMALIZE_COST=1` 时，A 的代价均值按这两个均值的算术平均值缩放。
 
 For each token `s`, shortest paths preserve the actual feature graph: an attention edge connects matching feature positions within the appropriate heads. Construct `D_XO(s)` from the full `C_v -> c[:,s] -> C_o` adjacency. Take minima over complete feature paths; do not independently minimize the V and O matrices before composing them, which could join different feature positions incorrectly.
 
@@ -355,7 +363,15 @@ Zero attention connections have no curvature (`NaN`) and are skipped by OT. Nonf
 
 每个文件保存一个 layer、一个 prompt 的聚合 A、对应曲率和 token 排序，形状为 `[query_heads, key_tokens]`，并保存选中的原始 A 行。无有效曲率时为 `NaN`，排序末尾以 `-1` 标记；相同曲率按 token 原顺序排列。
 
-`analysis/layer_NNN_A_summary.txt` keeps separate curvature summaries for every prompt. Its overall section pools cost means, neighbor counts, and score counts only; it does not reduce prompt score tensors. `prev`, `cur`, and `next` cost means refer to V projection, A coefficients, and O projection respectively. Neighbor counts exclude center nodes. New curvature summaries and `total_edges` include token 0; in curvature-first modes, `edge_evaluations` counts evaluated finite A edges across the selected rows. Previously saved summaries keep their original counts.
+`analysis/layer_NNN_A_summary.txt` reports the mean, population variance, minimum and maximum of finite V (`prev`), attention (`cur`) and O (`next`) costs per prompt and overall. The layer statistics pool individual edge occurrences across prompts and selected rows, using the same neighbor weights as the means. Empty cost groups report `nan`. Neighbor counts exclude center nodes. New curvature summaries and `total_edges` include token 0. In curvature-first modes, `edge_evaluations` counts evaluated finite A edges across the selected rows.
+
+Use the original calculation settings and output directory to regenerate summaries only.
+
+```bash
+LOG_ONLY=1 OUTPUT_DIR=logs/graph_curvature/my_run bash graph_curvature/run.sh
+```
+
+`LOG_ONLY=1` (`--log-only`) runs the offline forward pass layer by layer. It reuses saved metrics where available and computes missing cost statistics without shortest paths or optimal transport. It replaces the layer summaries and leaves score files untouched. Prompts without saved scores omit curvature fields. Overall curvature counts require scores for every prompt.
 
 ## Saved curvature token profiles
 
@@ -384,7 +400,7 @@ The initial version-5 audit at neighbor quantile 0.85 compared 480 curvature/agg
 
 On an A40, 128 CPU/GPU curvature cases matched, including GPU path construction with CPU OT workers. A real cached Granite 3.3 2B run through `run.sh` calculated and saved one prompt's first-layer curvature with 8 tokens and requested k=32, then resumed without recalculation. Its attention and projected features agreed with native model computations, saved curvature replayed exactly, and CPU/GPU curvature matched. This is a small model correctness check, not a full dataset accuracy run.
 
-After the neighbor quantile changed to the current 0.70 setting, 192 additional independent distribution/graph/LP cases and 32 CPU/GPU cases passed. A fresh real Granite `run.sh` calculation saved finite scores with quantile 0.70 and rejected resuming results recorded with quantile 0.85.
+After the neighbor quantile changed to 0.70, 192 additional independent distribution/graph/LP cases and 32 CPU/GPU cases passed. A fresh real Granite `run.sh` calculation saved finite scores with quantile 0.70 and rejected resuming results recorded with quantile 0.85.
 
 CPU model checks compared Llama, Granite, and Qwen3 native hidden states/activations and attention with the collector in float32/bfloat16. Collection and all aggregation modes preserved model weights, input tensors, projection caches, and collected operations. End-to-end validation at quantile 0.85 used the real LongBench LCC scorer with a tiny two-layer Granite model and two prompts: 144 cases across all four aggregation modes, including saved-score evaluation, full-model ranking, and online compression. Physical KV budgets matched, and online/offline scores agreed. Complete/partial resume, changed-setting rejection, CLI options, and shell workflows also passed. Temporary validation scripts and outputs were removed.
 

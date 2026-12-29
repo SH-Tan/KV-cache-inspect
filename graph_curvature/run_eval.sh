@@ -7,13 +7,13 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # Evaluate saved scores; no curvature calculation is performed.
 PYTHON_BIN="${PYTHON_BIN:-/home/tans5/anaconda3/envs/prune_llm/bin/python}"
 # For curvature_both, select the saved .../curvature_min or .../curvature_mean folder.
-CURVATURE_DIR="${CURVATURE_DIR:-$REPO_DIR/logs/graph_curvature/20261123_162746/longbench_trec}"
+CURVATURE_DIR="${CURVATURE_DIR:-$REPO_DIR/logs/graph_curvature/100prompts_nobeta_neib_costnorm/longbench_trec}"
 GPU="${GPU:-0}"
 # These methods reduce the saved scores across heads, independently of query aggregation.
 PRESSES="${PRESSES:-curvature_min,curvature_mean,curvature_second_min,SnapKVPress,ExpectedAttentionPress,PyramidKVPress}" # SnapKVPress,ExpectedAttentionPress,PyramidKVPress
 COMPRESSION_RATIOS="${COMPRESSION_RATIOS:-0.3,0.5,0.7,0.9}"
 # Direct curvature methods load saved scores; other methods use native scoring.
-SCORE_SOURCE="${SCORE_SOURCE:-native}"  # native, curvature
+SCORE_SOURCE="${SCORE_SOURCE:-curvature}"  # native, curvature
 CURVATURE_REDUCTION="${CURVATURE_REDUCTION:-min}"
 CURVATURE_RANKING="${CURVATURE_RANKING:-layer}"  # model shares the direct curvature budget across layers.
 PRUNE_LAYER_START="${PRUNE_LAYER_START:-0}"
